@@ -1,9 +1,6 @@
 import os
-import asyncio
-import threading
 import discord
 from discord.ext import commands, tasks
-from discord.ext import voice_recv
 from discord import app_commands
 from dotenv import load_dotenv
 import datetime
@@ -12,7 +9,6 @@ import time
 import re
 import unicodedata
 from collections import defaultdict, deque
-import numpy as np
 
 load_dotenv()
 
@@ -84,14 +80,6 @@ def create_guild_settings_table():
         CREATE TABLE IF NOT EXISTS guild_settings (
             guild_id INTEGER PRIMARY KEY,
             ban_feature INTEGER DEFAULT 0
-        )
-    """)
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS voice_monitor_sessions (
-            guild_id INTEGER PRIMARY KEY,
-            voice_channel_id INTEGER NOT NULL,
-            notice_channel_id INTEGER NOT NULL,
-            notice_message_id INTEGER NOT NULL
         )
     """)
     conn.commit()
@@ -243,39 +231,6 @@ def set_mod_log_channel_id(guild_id, channel_id):
         VALUES (?, ?)
         ON CONFLICT(guild_id) DO UPDATE SET mod_log_channel_id = excluded.mod_log_channel_id
     """, (guild_id, channel_id))
-    conn.commit()
-    conn.close()
-
-def save_voice_monitor_notice(guild_id, voice_channel_id, notice_channel_id, notice_message_id):
-    conn = sqlite3.connect(os.path.join(Base_dir, "guild_settings.db"))
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO voice_monitor_sessions
-            (guild_id, voice_channel_id, notice_channel_id, notice_message_id)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(guild_id) DO UPDATE SET
-            voice_channel_id = excluded.voice_channel_id,
-            notice_channel_id = excluded.notice_channel_id,
-            notice_message_id = excluded.notice_message_id
-    """, (guild_id, voice_channel_id, notice_channel_id, notice_message_id))
-    conn.commit()
-    conn.close()
-
-def get_voice_monitor_notices():
-    conn = sqlite3.connect(os.path.join(Base_dir, "guild_settings.db"))
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT guild_id, voice_channel_id, notice_channel_id, notice_message_id
-        FROM voice_monitor_sessions
-    """)
-    rows = cursor.fetchall()
-    conn.close()
-    return rows
-
-def clear_voice_monitor_notice(guild_id):
-    conn = sqlite3.connect(os.path.join(Base_dir, "guild_settings.db"))
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM voice_monitor_sessions WHERE guild_id = ?", (guild_id,))
     conn.commit()
     conn.close()
 
@@ -512,418 +467,6 @@ intents.message_content = True
 intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-voice_sessions = {}
-stale_voice_notices_reconciled = False
-WHISPER_MODEL_NAME = "base"
-WHISPER_MODEL_LOCK = threading.Lock()
-WHISPER_MODEL = None
-VOICE_SAMPLE_RATE = 48000
-VOICE_CHANNELS = 2
-VOICE_SAMPLE_WIDTH = 2
-VOICE_SEGMENT_SECONDS = 4
-VOICE_MIN_SEGMENT_SECONDS = 0.75
-VOICE_SEGMENT_BYTES = (
-    VOICE_SAMPLE_RATE * VOICE_CHANNELS * VOICE_SAMPLE_WIDTH * VOICE_SEGMENT_SECONDS
-)
-VOICE_MIN_SEGMENT_BYTES = int(
-    VOICE_SAMPLE_RATE * VOICE_CHANNELS * VOICE_SAMPLE_WIDTH * VOICE_MIN_SEGMENT_SECONDS
-)
-
-def _get_whisper_model_locked():
-    """Load the local multilingual Whisper model once, while holding its lock."""
-    global WHISPER_MODEL
-    if WHISPER_MODEL is None:
-        from faster_whisper import WhisperModel
-
-        print(f"[Voice moderation] Loading local Whisper model: {WHISPER_MODEL_NAME}")
-        WHISPER_MODEL = WhisperModel(
-            WHISPER_MODEL_NAME,
-            device="cpu",
-            compute_type="int8",
-        )
-        print("[Voice moderation] Local Whisper model is ready.")
-    return WHISPER_MODEL
-
-def load_whisper_model():
-    with WHISPER_MODEL_LOCK:
-        return _get_whisper_model_locked()
-
-def transcribe_voice_audio(pcm_data):
-    """Convert Discord's 48 kHz stereo PCM to mono 16 kHz and transcribe locally."""
-    usable_bytes = len(pcm_data) - (len(pcm_data) % (VOICE_CHANNELS * VOICE_SAMPLE_WIDTH))
-    if usable_bytes < VOICE_MIN_SEGMENT_BYTES:
-        return ""
-
-    samples = np.frombuffer(pcm_data[:usable_bytes], dtype="<i2")
-    stereo = samples.reshape(-1, VOICE_CHANNELS).astype(np.float32)
-    mono = stereo.mean(axis=1)
-    mono = mono[:len(mono) - (len(mono) % 3)]
-    audio = mono.reshape(-1, 3).mean(axis=1) / 32768.0
-
-    with WHISPER_MODEL_LOCK:
-        model = _get_whisper_model_locked()
-        segments, _ = model.transcribe(
-            audio,
-            beam_size=1,
-            vad_filter=True,
-            condition_on_previous_text=False,
-        )
-        return " ".join(segment.text.strip() for segment in segments).strip()
-
-class VoiceModerationSink(voice_recv.AudioSink):
-    """Keep short audio segments in memory and submit them to local Whisper."""
-
-    def __init__(self, guild_id, voice_channel_id, notice_channel_id, loop):
-        super().__init__()
-        self.guild_id = guild_id
-        self.voice_channel_id = voice_channel_id
-        self.notice_channel_id = notice_channel_id
-        self.loop = loop
-        self.buffers = defaultdict(bytearray)
-        self.members = {}
-        self.processing = set()
-        self.flush_requested = set()
-        self.lock = threading.Lock()
-        self.closed = False
-        self.active_tasks = set()
-
-    def wants_opus(self):
-        return False
-
-    def write(self, user, data):
-        if user is None or user.bot:
-            return
-        user_guild = getattr(user, "guild", None)
-        if user_guild is None or user_guild.id != self.guild_id:
-            return
-        guild_permissions = getattr(user, "guild_permissions", None)
-        if guild_permissions and guild_permissions.moderate_members:
-            return
-        pcm_data = getattr(data, "pcm", None)
-        if not pcm_data:
-            return
-
-        with self.lock:
-            if self.closed:
-                return
-            user_id = user.id
-            self.members[user_id] = user
-            self.buffers[user_id].extend(pcm_data)
-            ready = len(self.buffers[user_id]) >= VOICE_SEGMENT_BYTES
-        if ready:
-            self._queue_ready_segment(user)
-
-    @voice_recv.AudioSink.listener()
-    def on_voice_member_speaking_stop(self, member):
-        self._queue_ready_segment(member, flush=True)
-
-    @voice_recv.AudioSink.listener()
-    def on_voice_member_disconnect(self, member, ssrc=None):
-        self._queue_ready_segment(member, flush=True)
-
-    def _queue_ready_segment(self, member, flush=False):
-        user_id = member.id
-        with self.lock:
-            if self.closed and not flush:
-                return
-            self.members[user_id] = member
-            if flush:
-                self.flush_requested.add(user_id)
-            buffer = self.buffers[user_id]
-            if user_id in self.processing:
-                return
-
-            if len(buffer) >= VOICE_SEGMENT_BYTES:
-                chunk = bytes(buffer[:VOICE_SEGMENT_BYTES])
-                del buffer[:VOICE_SEGMENT_BYTES]
-            elif user_id in self.flush_requested and len(buffer) >= VOICE_MIN_SEGMENT_BYTES:
-                usable_bytes = len(buffer) - (len(buffer) % (VOICE_CHANNELS * VOICE_SAMPLE_WIDTH))
-                chunk = bytes(buffer[:usable_bytes])
-                del buffer[:usable_bytes]
-                self.flush_requested.discard(user_id)
-            else:
-                if user_id in self.flush_requested:
-                    buffer.clear()
-                    self.flush_requested.discard(user_id)
-                if not buffer:
-                    self.buffers.pop(user_id, None)
-                    self.members.pop(user_id, None)
-                return
-            self.processing.add(user_id)
-
-        try:
-            self.loop.call_soon_threadsafe(self._launch, member, chunk)
-        except RuntimeError as error:
-            with self.lock:
-                self.processing.discard(user_id)
-            print(f"[Voice moderation] Could not schedule audio processing: {error}")
-
-    def _launch(self, member, pcm_data):
-        task = self.loop.create_task(self._process_segment(member, pcm_data))
-        self.active_tasks.add(task)
-        task.add_done_callback(self.active_tasks.discard)
-
-    async def _process_segment(self, member, pcm_data):
-        try:
-            transcript = await asyncio.to_thread(transcribe_voice_audio, pcm_data)
-            if transcript:
-                await handle_voice_transcript(
-                    self.guild_id,
-                    self.voice_channel_id,
-                    self.notice_channel_id,
-                    member.id,
-                    transcript,
-                )
-        except Exception as error:
-            print(f"[Voice moderation] Audio processing failed for member {member.id}: {error}")
-        finally:
-            self._continue_member(member)
-
-    def _continue_member(self, member):
-        user_id = member.id
-        with self.lock:
-            buffer = self.buffers.get(user_id)
-            if buffer is None:
-                self.processing.discard(user_id)
-                self.members.pop(user_id, None)
-                return
-
-            if len(buffer) >= VOICE_SEGMENT_BYTES:
-                chunk = bytes(buffer[:VOICE_SEGMENT_BYTES])
-                del buffer[:VOICE_SEGMENT_BYTES]
-            elif user_id in self.flush_requested and len(buffer) >= VOICE_MIN_SEGMENT_BYTES:
-                usable_bytes = len(buffer) - (len(buffer) % (VOICE_CHANNELS * VOICE_SAMPLE_WIDTH))
-                chunk = bytes(buffer[:usable_bytes])
-                del buffer[:usable_bytes]
-                self.flush_requested.discard(user_id)
-            else:
-                if user_id in self.flush_requested:
-                    buffer.clear()
-                    self.flush_requested.discard(user_id)
-                self.processing.discard(user_id)
-                if not buffer:
-                    self.buffers.pop(user_id, None)
-                    self.members.pop(user_id, None)
-                return
-
-        self._launch(member, chunk)
-
-    def flush_all(self):
-        with self.lock:
-            members = list(self.members.values())
-        for member in members:
-            self._queue_ready_segment(member, flush=True)
-
-    def cleanup(self):
-        with self.lock:
-            if self.closed:
-                return
-            self.closed = True
-            members = list(self.members.values())
-        for member in members:
-            self._queue_ready_segment(member, flush=True)
-
-    async def wait_for_idle(self, timeout=20):
-        deadline = self.loop.time() + timeout
-        while self.loop.time() < deadline:
-            with self.lock:
-                if not self.processing:
-                    return True
-            await asyncio.sleep(0.1)
-        return False
-
-async def edit_voice_notice(notice_channel_id, notice_message_id, content):
-    channel = bot.get_channel(notice_channel_id)
-    if channel is None:
-        try:
-            channel = await bot.fetch_channel(notice_channel_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as error:
-            print(f"[Voice moderation] Could not fetch status channel {notice_channel_id}: {error}")
-            return False
-    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-        return False
-    try:
-        message = await channel.fetch_message(notice_message_id)
-        await message.edit(content=content)
-        return True
-    except (discord.NotFound, discord.Forbidden, discord.HTTPException) as error:
-        print(f"[Voice moderation] Could not update status message {notice_message_id}: {error}")
-        return False
-
-async def reconcile_stale_voice_notices():
-    """Mark notices left active by a prior bot process as stopped."""
-    for guild_id, voice_channel_id, notice_channel_id, notice_message_id in get_voice_monitor_notices():
-        await edit_voice_notice(
-            notice_channel_id,
-            notice_message_id,
-            "⏹️ Voice moderation stopped because the bot restarted. No voice audio is currently being monitored.",
-        )
-        clear_voice_monitor_notice(guild_id)
-
-async def handle_voice_transcript(
-    guild_id,
-    voice_channel_id,
-    notice_channel_id,
-    member_id,
-    transcript,
-):
-    session = voice_sessions.get(guild_id)
-    if (
-        not session
-        or session.get("stopping")
-        or session["voice_channel_id"] != voice_channel_id
-    ):
-        return
-
-    guild = bot.get_guild(guild_id)
-    member = guild.get_member(member_id) if guild else None
-    if member is None or member.bot or member.guild_permissions.moderate_members:
-        return
-
-    banned_words = get_naughty_words(guild_id)
-    if not banned_words or not contains_banned_word(transcript, banned_words):
-        return
-
-    warning_count = increase_and_get_warning_count(
-        member.id,
-        guild_id,
-        "voice_banned_word",
-        get_warning_expiry_days(guild_id),
-    )
-    action = f"Warning #{warning_count}"
-    disconnected = False
-
-    if warning_count >= 5:
-        if member.voice and member.voice.channel and member.voice.channel.id == voice_channel_id:
-            try:
-                await member.move_to(None, reason="Fifth voice banned-word warning")
-                action = "Disconnect from voice (5th warning)"
-                disconnected = True
-            except discord.Forbidden:
-                action = "Voice disconnect failed (permission issue)"
-            except discord.HTTPException as error:
-                action = "Voice disconnect failed"
-                print(f"[Voice moderation] Could not disconnect member {member.id}: {error}")
-        else:
-            action = f"Warning #{warning_count} (member already left voice)"
-
-    if disconnected:
-        dm_text = (
-            f"You were disconnected from the voice channel in **{guild.name}** after your "
-            "5th voice banned-word warning. You were not kicked from the server."
-        )
-        public_text = (
-            f"⛔ Voice moderation disconnected **{discord.utils.escape_markdown(member.display_name)}** "
-            "from voice after their 5th voice warning. They were not kicked from the server."
-        )
-    elif warning_count >= 5 and action.startswith("Voice disconnect failed"):
-        dm_text = (
-            f"This was voice warning **{warning_count}/5** in **{guild.name}**, but I could not disconnect "
-            "you from voice. A moderator has been notified."
-        )
-        public_text = (
-            f"⚠️ The 5th voice warning was recorded for "
-            f"**{discord.utils.escape_markdown(member.display_name)}**, but I could not disconnect them. "
-            "Please grant the bot **Move Members** permission."
-        )
-    elif warning_count >= 5:
-        dm_text = (
-            f"This is voice warning **{warning_count}/5** in **{guild.name}**. You had already left the "
-            "monitored voice channel, so no disconnect was needed. The next detected voice violation after "
-            "you rejoin will disconnect you from voice."
-        )
-        public_text = (
-            f"⚠️ Voice moderation recorded warning **{warning_count}/5** for "
-            f"**{discord.utils.escape_markdown(member.display_name)}** after they had already left voice."
-        )
-    else:
-        remaining = max(0, 5 - warning_count)
-        dm_text = (
-            f"Please do not use words on this server's banned-word list in voice. "
-            f"This is voice warning **{warning_count}/5**. "
-            + ("Your next voice warning will disconnect you from voice." if remaining == 1 else
-               f"{remaining} more voice warning(s) will disconnect you from voice.")
-        )
-        public_text = (
-            f"⚠️ Voice moderation warned **{discord.utils.escape_markdown(member.display_name)}** "
-            f"({warning_count}/5 voice warnings)."
-        )
-        if warning_count >= 5 and action == "Warning #5 (member already left voice)":
-            public_text += " The member had already left the monitored voice channel."
-
-    try:
-        await member.send(dm_text)
-    except (discord.Forbidden, discord.HTTPException):
-        pass
-
-    notice_channel = bot.get_channel(notice_channel_id)
-    if notice_channel is None:
-        try:
-            notice_channel = await bot.fetch_channel(notice_channel_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as error:
-            print(f"[Voice moderation] Could not fetch warning channel {notice_channel_id}: {error}")
-            notice_channel = None
-    if isinstance(notice_channel, (discord.TextChannel, discord.Thread)):
-        try:
-            await notice_channel.send(
-                public_text,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except (discord.Forbidden, discord.HTTPException) as error:
-            print(f"[Voice moderation] Could not send warning in guild {guild_id}: {error}")
-
-    # Store the action and warning count, but never persist the recognized transcript.
-    log_infraction(
-        member.id,
-        str(member),
-        guild_id,
-        f"Voice banned-word filter: {action}",
-        "[voice transcript omitted for privacy]",
-    )
-    await send_mod_action_log(
-        guild,
-        member,
-        "Voice banned-word filter",
-        action,
-        warning_count,
-        None,
-        "A configured banned word was detected in locally transcribed voice audio.",
-    )
-
-async def stop_voice_moderation(guild_id, stopped_message):
-    session = voice_sessions.get(guild_id)
-    if not session or session.get("stopping"):
-        return False
-
-    session["stopping"] = True
-    voice_client = session["voice_client"]
-    sink = session["sink"]
-    sink.flush_all()
-    try:
-        if voice_client.is_listening():
-            voice_client.stop_listening()
-    except (discord.ClientException, AttributeError) as error:
-        print(f"[Voice moderation] Could not stop the audio listener in guild {guild_id}: {error}")
-
-    idle = await sink.wait_for_idle()
-    if not idle:
-        print(f"[Voice moderation] Audio processing did not finish before stopping guild {guild_id}.")
-
-    voice_sessions.pop(guild_id, None)
-    clear_voice_monitor_notice(guild_id)
-    try:
-        if voice_client.is_connected():
-            await voice_client.disconnect(force=True)
-    except (discord.ClientException, discord.HTTPException) as error:
-        print(f"[Voice moderation] Could not disconnect from voice in guild {guild_id}: {error}")
-
-    await edit_voice_notice(
-        session["notice_channel_id"],
-        session["notice_message_id"],
-        f"⏹️ **Voice moderation stopped.** {stopped_message}",
-    )
-    return True
-
 # ---- HELPERS ----
 
 def get_target_channel(guild):
@@ -971,13 +514,8 @@ async def cleanup_old_logs():
 
 @bot.event
 async def on_ready():
-    global stale_voice_notices_reconciled
-    if not stale_voice_notices_reconciled:
-        stale_voice_notices_reconciled = True
-        await reconcile_stale_voice_notices()
     await bot.tree.sync()
-    if not cleanup_old_logs.is_running():
-        cleanup_old_logs.start()
+    cleanup_old_logs.start()
     assert bot.user
     print(f"Logged in as {bot.user.name}, bot is online")
 
@@ -999,11 +537,7 @@ async def on_guild_join(guild):
         description="Built by Allancash123 to help keep your server clean and safe.",
         color=discord.Color.blue()
     )
-    embed.add_field(
-        name="What I do",
-        value="I filter banned words, detect spam, alert you to raids, and can locally monitor voice when a moderator starts it.",
-        inline=False
-    )
+    embed.add_field(name="What I do", value="I automatically filter banned words, detect spam, and alert you to raids — keeping your server clean and safe.", inline=False)
     embed.add_field(
         name="⚠️ Warning System",
         value=(
@@ -1019,15 +553,6 @@ async def on_guild_join(guild):
         value=(
             "Automatically actions users who send too many messages too quickly or mass-mention members.\n"
             "Enable with `/spamprotection`."
-        ),
-        inline=False
-    )
-    embed.add_field(
-        name="🎙️ Voice moderation *(moderator-controlled)*",
-        value=(
-            "Use `/voicestart` while in a voice channel to monitor it for banned words, or `/voicestop` to stop. "
-            "Audio is transcribed locally by the bot and is not sent to an external transcription service, recorded, "
-            "or stored. Voice warnings are separate; the 5th warning disconnects the member from voice only."
         ),
         inline=False
     )
@@ -1071,19 +596,6 @@ async def on_message(message):
                 await handle_infraction(message, offense_type="spam", detail=spam_reason)
 
     await bot.process_commands(message)
-
-@bot.event
-async def on_voice_state_update(member, before, after):
-    if bot.user is None or member.id != bot.user.id:
-        return
-    session = voice_sessions.get(member.guild.id)
-    if not session or session.get("stopping"):
-        return
-    if after.channel is None or after.channel.id != session["voice_channel_id"]:
-        await stop_voice_moderation(
-            member.guild.id,
-            "Voice moderation stopped because the bot left the monitored voice channel.",
-        )
 
 async def send_mod_action_log(guild, member, offense_label, action, warning_count, content, detail=None):
     channel_id = get_mod_log_channel_id(guild.id)
@@ -1305,15 +817,6 @@ async def announce(ctx):
             "Can detect rapid messages, repeated identical messages, mass mentions, and link floods. "
             "Detected spam uses its own warning count, separate from banned-word warnings.\n"
             "**Off by default** — enable with `/spamprotection`."
-        ),
-        inline=False
-    )
-    embed.add_field(
-        name="🎙️ Voice moderation",
-        value=(
-            "Moderators can start local banned-word monitoring with `/voicestart` and stop it with `/voicestop`. "
-            "A public notice appears while it is active. Voice warnings are separate, and the 5th warning "
-            "disconnects the member from voice only."
         ),
         inline=False
     )
@@ -1592,7 +1095,6 @@ async def slash_warnings(interaction: discord.Interaction, member: discord.Membe
     expiry_days = get_warning_expiry_days(interaction.guild.id)
     spam_count = get_warning_count(member.id, interaction.guild.id, "spam", expiry_days)
     word_count = get_warning_count(member.id, interaction.guild.id, "banned_word", expiry_days)
-    voice_count = get_warning_count(member.id, interaction.guild.id, "voice_banned_word", expiry_days)
     expiry_text = f"{expiry_days} days" if expiry_days else "never"
     embed = discord.Embed(
         title=f"Active warnings for {member.display_name}",
@@ -1600,7 +1102,6 @@ async def slash_warnings(interaction: discord.Interaction, member: discord.Membe
     )
     embed.add_field(name="Spam", value=str(spam_count), inline=True)
     embed.add_field(name="Banned words", value=str(word_count), inline=True)
-    embed.add_field(name="Voice banned words", value=str(voice_count), inline=True)
     embed.set_footer(text=f"Warnings expire after {expiry_text} without a new warning.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -1692,176 +1193,6 @@ async def slash_raidprotection(interaction: discord.Interaction):
     )
     await interaction.response.send_message(f"Raid protection is now {status}.\n{detail}")
 
-@bot.tree.command(
-    name="voicestart",
-    description="Start local banned-word monitoring in your current voice channel (Moderators only)",
-)
-@app_commands.checks.has_permissions(moderate_members=True)
-async def slash_voicestart(interaction: discord.Interaction):
-    guild = interaction.guild
-    member = interaction.user
-    if guild is None or not isinstance(member, discord.Member):
-        await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
-        return
-    if member.voice is None or not isinstance(member.voice.channel, discord.VoiceChannel):
-        await interaction.response.send_message(
-            "Join a regular voice channel before starting voice moderation.",
-            ephemeral=True,
-        )
-        return
-    if not get_naughty_words(guild.id):
-        await interaction.response.send_message(
-            "Add at least one banned word with `/addword` before starting voice moderation.",
-            ephemeral=True,
-        )
-        return
-    if guild.id in voice_sessions:
-        await interaction.response.send_message(
-            "Voice moderation is already active in this server. Use `/voicestop` to stop it.",
-            ephemeral=True,
-        )
-        return
-    if guild.voice_client and guild.voice_client.is_connected():
-        await interaction.response.send_message(
-            "The bot is already connected to voice in this server. Disconnect it before starting voice moderation.",
-            ephemeral=True,
-        )
-        return
-
-    voice_channel = member.voice.channel
-    bot_member = guild.me
-    if bot_member is None:
-        await interaction.response.send_message("I could not verify my server permissions.", ephemeral=True)
-        return
-    permissions = voice_channel.permissions_for(bot_member)
-    missing = [
-        name for name, allowed in (
-            ("View Channel", permissions.view_channel),
-            ("Connect", permissions.connect),
-            ("Move Members", permissions.move_members),
-        )
-        if not allowed
-    ]
-    if missing:
-        await interaction.response.send_message(
-            "I need these permissions in the voice channel to moderate it: "
-            + ", ".join(missing)
-            + ".",
-            ephemeral=True,
-        )
-        return
-
-    notice_channel = interaction.channel
-    if not isinstance(notice_channel, (discord.TextChannel, discord.Thread)):
-        await interaction.response.send_message(
-            "Run this command from a server text channel so I can post the monitoring notice.",
-            ephemeral=True,
-        )
-        return
-
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    await interaction.edit_original_response(
-        content=(
-            "Loading the local Whisper model. The first start may take longer while the model downloads; "
-            "no voice audio is captured until the public notice is posted."
-        )
-    )
-    try:
-        await asyncio.to_thread(load_whisper_model)
-    except Exception as error:
-        print(f"[Voice moderation] Could not load the local Whisper model: {error}")
-        await interaction.edit_original_response(
-            content="Voice moderation could not start because the local Whisper model failed to load."
-        )
-        return
-
-    notice_message = None
-    voice_client = None
-    sink = None
-    try:
-        notice_message = await notice_channel.send(
-            f"🎙️ **Voice moderation is starting** in {voice_channel.mention}. "
-            "Audio will be transcribed locally by the bot, not sent to an external transcription service. "
-            "Temporary audio is held in memory only; recordings and transcripts are not stored. "
-            "Voice warnings are separate, and the 5th warning disconnects the member from voice only."
-        )
-        save_voice_monitor_notice(
-            guild.id,
-            voice_channel.id,
-            notice_channel.id,
-            notice_message.id,
-        )
-        voice_client = await voice_channel.connect(cls=voice_recv.VoiceRecvClient)
-        sink = VoiceModerationSink(
-            guild.id,
-            voice_channel.id,
-            notice_channel.id,
-            asyncio.get_running_loop(),
-        )
-        voice_client.listen(sink)
-        voice_sessions[guild.id] = {
-            "voice_channel_id": voice_channel.id,
-            "notice_channel_id": notice_channel.id,
-            "notice_message_id": notice_message.id,
-            "voice_client": voice_client,
-            "sink": sink,
-        }
-        await notice_message.edit(
-            content=(
-                f"🔴 **Voice moderation is active** in {voice_channel.mention}. "
-                "Audio is transcribed locally by the bot, not sent to an external transcription service. "
-                "Temporary audio is held in memory only; recordings and transcripts are not stored. "
-                "Voice warnings are separate, and the 5th warning disconnects the member from voice only. "
-                "Use `/voicestop` to stop monitoring."
-            )
-        )
-        await interaction.edit_original_response(
-            content=f"Voice moderation is active in {voice_channel.mention}."
-        )
-    except Exception as error:
-        print(f"[Voice moderation] Could not start monitoring in guild {guild.id}: {error}")
-        voice_sessions.pop(guild.id, None)
-        clear_voice_monitor_notice(guild.id)
-        if sink is not None:
-            sink.cleanup()
-        if voice_client is not None:
-            try:
-                if voice_client.is_listening():
-                    voice_client.stop_listening()
-                if voice_client.is_connected():
-                    await voice_client.disconnect(force=True)
-            except (discord.ClientException, discord.HTTPException) as disconnect_error:
-                print(f"[Voice moderation] Could not clean up a failed voice start: {disconnect_error}")
-        if notice_message is not None:
-            try:
-                await notice_message.edit(
-                    content="❌ Voice moderation did not start. No audio is being monitored."
-                )
-            except discord.HTTPException:
-                pass
-        await interaction.edit_original_response(
-            content="Voice moderation could not start. Check that I can connect and move members in that channel."
-        )
-
-@bot.tree.command(
-    name="voicestop",
-    description="Stop voice moderation in this server (Moderators only)",
-)
-@app_commands.checks.has_permissions(moderate_members=True)
-async def slash_voicestop(interaction: discord.Interaction):
-    if interaction.guild is None:
-        await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
-        return
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    stopped = await stop_voice_moderation(
-        interaction.guild.id,
-        "A moderator stopped monitoring. No voice audio is currently being monitored.",
-    )
-    if stopped:
-        await interaction.edit_original_response(content="Voice moderation has stopped.")
-    else:
-        await interaction.edit_original_response(content="Voice moderation is not active in this server.")
-
 @bot.tree.command(name="support", description="Support Mod Bot's development")
 async def slash_support(interaction: discord.Interaction):
     embed = discord.Embed(
@@ -1887,10 +1218,8 @@ async def slash_about(interaction: discord.Interaction):
         "- 2nd warning = 1 hour timeout.\n"
         "- 3rd warning = 2 hour timeout.\n"
         "- 4th warning = Ban *(optional, off by default — Moderators can enable it with `/banfeature`)*\n\n"
-        "Spam, text banned-word, and voice banned-word warnings have separate counts and expire after 30 days by default. "
+        "Spam and banned-word warnings have separate counts and expire after 30 days by default. "
         "Moderators can change expiry with `/warningexpiry` and configure a private action-log channel with `/setmodlog`.\n\n"
-        "Voice moderation is started by a moderator with `/voicestart` and stopped with `/voicestop`. "
-        "Speech is transcribed locally; the 5th voice warning disconnects the member from voice only.\n\n"
         "Use `/commands` to see the full list of commands."
     )
 
@@ -1909,8 +1238,6 @@ async def slash_list_commands(interaction: discord.Interaction):
         "`/banfeature` - Toggle the 4th warning ban on or off (Moderators only)\n"
         "`/spamprotection` - Toggle message, repeat, mention & link-spam protection (Moderators only)\n"
         "`/raidprotection` - Toggle raid join alerts (Moderators only)\n"
-        "`/voicestart` - Start local voice banned-word monitoring in your current voice channel (Moderators only)\n"
-        "`/voicestop` - Stop voice monitoring in this server (Moderators only)\n"
         "`/setmodlog <channel>` - Configure private moderation and raid logs (Moderators only; omit channel to clear)\n"
         "`/warningexpiry <days>` - Set warning expiry from 0 to 365 days; 0 disables expiry (Moderators only)\n"
         "`/support` - Support Mod Bot's development\n"
@@ -1918,11 +1245,10 @@ async def slash_list_commands(interaction: discord.Interaction):
 
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    response = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
     if isinstance(error, app_commands.MissingPermissions):
-        await response("You do not have permission to use this command.", ephemeral=True)
+        await interaction.response.send_message("You do not have permission to use this command.")
     else:
-        await response("Something went wrong. Please try again.", ephemeral=True)
+        await interaction.response.send_message("Something went wrong. Please try again.")
 
 # ---- RUN ----
 
