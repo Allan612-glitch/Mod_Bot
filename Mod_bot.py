@@ -388,7 +388,7 @@ def contains_banned_word(content, banned_words):
 
 OCR_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 OCR_MAX_IMAGE_PIXELS = 20_000_000
-OCR_MAX_IMAGE_SIDE = 2400
+OCR_MAX_IMAGE_SIDE = 1800
 OCR_SUPPORTED_EXTENSIONS = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 OCR_CONCURRENCY = asyncio.Semaphore(2)
 
@@ -403,7 +403,7 @@ def _extract_text_from_image_bytes(image_bytes):
         warnings.simplefilter("error", Image.DecompressionBombWarning)
         with Image.open(io.BytesIO(image_bytes)) as source:
             frame_count = getattr(source, "n_frames", 1)
-            frame_indexes = sorted({0, frame_count // 2, frame_count - 1})
+            frame_indexes = sorted({0, frame_count - 1})
             for frame_index in frame_indexes:
                 source.seek(frame_index)
                 width, height = source.size
@@ -421,7 +421,7 @@ def _extract_text_from_image_bytes(image_bytes):
                     (OCR_MAX_IMAGE_SIDE, OCR_MAX_IMAGE_SIDE),
                     Image.Resampling.LANCZOS,
                 )
-                if max(frame.size) < 1200:
+                if max(frame.size) < 900:
                     frame = frame.resize(
                         (frame.width * 2, frame.height * 2),
                         Image.Resampling.LANCZOS,
@@ -447,22 +447,29 @@ async def extract_text_from_image_attachment(attachment):
         return ""
 
     try:
-        image_bytes = await attachment.read()
-        if len(image_bytes) > OCR_MAX_IMAGE_BYTES:
-            print("[Image OCR] Skipped an image attachment larger than the 10 MiB scan limit.")
-            return ""
         async with OCR_CONCURRENCY:
+            image_bytes = await attachment.read()
+            if len(image_bytes) > OCR_MAX_IMAGE_BYTES:
+                print("[Image OCR] Skipped an image attachment larger than the 10 MiB scan limit.")
+                return ""
             return await asyncio.to_thread(_extract_text_from_image_bytes, image_bytes)
     except Exception as error:
         print(f"[Image OCR] Could not scan an image attachment ({type(error).__name__}).")
         return ""
 
 async def message_contains_banned_image(message, banned_words):
-    for attachment in message.attachments:
-        extracted_text = await extract_text_from_image_attachment(attachment)
-        if extracted_text and contains_banned_word(extracted_text, banned_words):
-            return True
-    return False
+    image_attachments = [
+        attachment
+        for attachment in message.attachments
+        if is_ocr_image_attachment(attachment)
+    ]
+    extracted_texts = await asyncio.gather(
+        *(extract_text_from_image_attachment(attachment) for attachment in image_attachments)
+    )
+    return any(
+        extracted_text and contains_banned_word(extracted_text, banned_words)
+        for extracted_text in extracted_texts
+    )
 
 # ---- SPAM / RAID CONSTANTS & TRACKERS ----
 
