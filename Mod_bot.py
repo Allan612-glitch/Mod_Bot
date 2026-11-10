@@ -908,6 +908,14 @@ async def announce(ctx):
         inline=False
     )
     embed.add_field(
+        name="🖼️ Image text scanning",
+        value=(
+            "The banned-word filter now uses local OCR to check text in supported image attachments against "
+            "your server's existing banned-word list. OCR can miss small, stylized, or hard-to-read text."
+        ),
+        inline=False
+    )
+    embed.add_field(
         name="🛡️ Spam protection",
         value=(
             "Can detect rapid messages, repeated identical messages, mass mentions, and link floods. "
