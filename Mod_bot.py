@@ -1,8 +1,13 @@
+import asyncio
+import io
 import os
+import warnings
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
 from dotenv import load_dotenv
+import pytesseract
+from PIL import Image, ImageOps
 import datetime
 import sqlite3
 import time
@@ -381,6 +386,84 @@ def contains_banned_word(content, banned_words):
             return True
     return False
 
+OCR_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+OCR_MAX_IMAGE_PIXELS = 20_000_000
+OCR_MAX_IMAGE_SIDE = 2400
+OCR_SUPPORTED_EXTENSIONS = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
+OCR_CONCURRENCY = asyncio.Semaphore(2)
+
+def is_ocr_image_attachment(attachment):
+    content_type = (attachment.content_type or "").lower()
+    extension = os.path.splitext(attachment.filename or "")[1].lower()
+    return content_type.startswith("image/") or extension in OCR_SUPPORTED_EXTENSIONS
+
+def _extract_text_from_image_bytes(image_bytes):
+    extracted_text = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        with Image.open(io.BytesIO(image_bytes)) as source:
+            frame_count = getattr(source, "n_frames", 1)
+            frame_indexes = sorted({0, frame_count // 2, frame_count - 1})
+            for frame_index in frame_indexes:
+                source.seek(frame_index)
+                width, height = source.size
+                if width <= 0 or height <= 0 or width * height > OCR_MAX_IMAGE_PIXELS:
+                    raise ValueError("Image dimensions exceed the OCR safety limit.")
+
+                frame = ImageOps.exif_transpose(source.copy())
+                if "A" in frame.getbands():
+                    background = Image.new("RGBA", frame.size, (255, 255, 255, 255))
+                    frame = Image.alpha_composite(background, frame.convert("RGBA")).convert("RGB")
+                else:
+                    frame = frame.convert("RGB")
+
+                frame.thumbnail(
+                    (OCR_MAX_IMAGE_SIDE, OCR_MAX_IMAGE_SIDE),
+                    Image.Resampling.LANCZOS,
+                )
+                if max(frame.size) < 1200:
+                    frame = frame.resize(
+                        (frame.width * 2, frame.height * 2),
+                        Image.Resampling.LANCZOS,
+                    )
+
+                readable = ImageOps.autocontrast(ImageOps.grayscale(frame))
+                extracted_text.append(
+                    pytesseract.image_to_string(
+                        readable,
+                        lang="eng",
+                        config="--oem 3 --psm 11",
+                        timeout=4,
+                    )
+                )
+
+    return "\n".join(extracted_text)[:5000]
+
+async def extract_text_from_image_attachment(attachment):
+    if not is_ocr_image_attachment(attachment):
+        return ""
+    if attachment.size > OCR_MAX_IMAGE_BYTES:
+        print("[Image OCR] Skipped an image attachment larger than the 10 MiB scan limit.")
+        return ""
+
+    try:
+        image_bytes = await attachment.read()
+        if len(image_bytes) > OCR_MAX_IMAGE_BYTES:
+            print("[Image OCR] Skipped an image attachment larger than the 10 MiB scan limit.")
+            return ""
+        async with OCR_CONCURRENCY:
+            return await asyncio.to_thread(_extract_text_from_image_bytes, image_bytes)
+    except Exception as error:
+        print(f"[Image OCR] Could not scan an image attachment ({type(error).__name__}).")
+        return ""
+
+async def message_contains_banned_image(message, banned_words):
+    for attachment in message.attachments:
+        extracted_text = await extract_text_from_image_attachment(attachment)
+        if extracted_text and contains_banned_word(extracted_text, banned_words):
+            return True
+    return False
+
 # ---- SPAM / RAID CONSTANTS & TRACKERS ----
 
 SPAM_MESSAGE_LIMIT = 5    # max messages allowed within the time window
@@ -537,7 +620,7 @@ async def on_guild_join(guild):
         description="Built by Allancash123 to help keep your server clean and safe.",
         color=discord.Color.blue()
     )
-    embed.add_field(name="What I do", value="I automatically filter banned words, detect spam, and alert you to raids — keeping your server clean and safe.", inline=False)
+    embed.add_field(name="What I do", value="I filter banned words in messages and image text with local OCR, detect spam, and alert you to raids — keeping your server clean and safe.", inline=False)
     embed.add_field(
         name="⚠️ Warning System",
         value=(
@@ -588,8 +671,14 @@ async def on_message(message):
 
     if not message.author.guild_permissions.moderate_members:
         banned_words = get_naughty_words(message.guild.id)
-        if banned_words and contains_banned_word(message.content, banned_words):
-            await handle_infraction(message, offense_type="banned_word")
+        text_match = bool(banned_words and contains_banned_word(message.content, banned_words))
+        image_match = False
+        if banned_words and not text_match and message.attachments:
+            image_match = await message_contains_banned_image(message, banned_words)
+
+        if text_match or image_match:
+            detail = "OCR found text matching this server's banned-word list in an image." if image_match else None
+            await handle_infraction(message, offense_type="banned_word", detail=detail)
         elif get_spam_protection_enabled(message.guild.id):
             spam_reason = get_spam_reason(message)
             if spam_reason:
@@ -1212,9 +1301,10 @@ async def slash_support(interaction: discord.Interaction):
 async def slash_about(interaction: discord.Interaction):
     await interaction.response.send_message(
         "**Moderation Bot**\n"
-        "This bot filters banned words, detects spam and helps moderators identify possible raids.\n\n"
+        "This bot filters banned words in messages and image attachments with local OCR, detects spam, and helps moderators identify possible raids.\n\n"
         "**How it works:**\n"
-        "- If a user says a banned word, they get a warning.\n"
+        "- Message text and readable text in supported images are checked against the server's banned-word list.\n"
+        "- If a user sends a banned word, they get a warning.\n"
         "- 2nd warning = 1 hour timeout.\n"
         "- 3rd warning = 2 hour timeout.\n"
         "- 4th warning = Ban *(optional, off by default — Moderators can enable it with `/banfeature`)*\n\n"
