@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands, tasks
 from discord import app_commands
 from dotenv import load_dotenv
-import pytesseract
+import tesserocr
 from PIL import Image, ImageOps
 import datetime
 import sqlite3
@@ -374,10 +374,21 @@ def _matching_variants(text):
             variants.add(re.sub(r"(.)\1+", r"\1", compact))
     return {variant for variant in variants if variant}
 
+def _banned_word_variants(text):
+    """Build banned-word variants without collapsing repeated letters."""
+    unicode_text = _unicode_normalize(text)
+    leet_text = unicode_text.translate(HOMOGLYPH_MAP).translate(LEET_MAP)
+    variants = {unicode_text, leet_text}
+    for value in (unicode_text, leet_text):
+        compact = "".join(char for char in value if char.isalnum())
+        if compact:
+            variants.add(compact)
+    return {variant for variant in variants if variant}
+
 def contains_banned_word(content, banned_words):
     content_variants = _matching_variants(content)
     for word in banned_words:
-        word_variants = _matching_variants(word)
+        word_variants = _banned_word_variants(word)
         if any(
             candidate in content_variant
             for candidate in word_variants
@@ -390,7 +401,7 @@ OCR_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 OCR_MAX_IMAGE_PIXELS = 20_000_000
 OCR_MAX_IMAGE_SIDE = 1800
 OCR_SUPPORTED_EXTENSIONS = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
-OCR_CONCURRENCY = asyncio.Semaphore(2)
+OCR_CONCURRENCY = asyncio.Semaphore(1)
 
 def is_ocr_image_attachment(attachment):
     content_type = (attachment.content_type or "").lower()
@@ -428,14 +439,13 @@ def _extract_text_from_image_bytes(image_bytes):
                     )
 
                 readable = ImageOps.autocontrast(ImageOps.grayscale(frame))
-                extracted_text.append(
-                    pytesseract.image_to_string(
-                        readable,
-                        lang="eng",
-                        config="--oem 3 --psm 11",
-                        timeout=4,
-                    )
-                )
+                with tesserocr.PyTessBaseAPI(
+                    path=os.path.join(Base_dir, "tessdata"),
+                    lang="eng",
+                    psm=tesserocr.PSM.SPARSE_TEXT,
+                ) as api:
+                    api.SetImage(readable)
+                    extracted_text.append(api.GetUTF8Text())
 
     return "\n".join(extracted_text)[:5000]
 
@@ -1357,6 +1367,6 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 
 # ---- RUN ----
 
-TOKEN = os.getenv("DISCORD_TOKEN_TEST")
-assert TOKEN, "DISCORD_TOKEN_TEST environment variable is not set"
+TOKEN = os.getenv("DISCORD_TOKEN")
+assert TOKEN, "DISCORD_TOKEN environment variable is not set"
 bot.run(TOKEN)
