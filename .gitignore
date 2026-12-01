@@ -1,0 +1,23 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# SQLite temporary files
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

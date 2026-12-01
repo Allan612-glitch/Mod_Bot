@@ -1,221 +1,175 @@
 # Discord Moderation Bot
 
-A Python moderation bot built with **discord.py** and **SQLite** for automated word filtering, warnings, timeouts, and moderation logging.
+A Discord moderation bot built with **discord.py** and **SQLite**. It filters banned words in messages and images, detects spam, alerts moderators to possible raids, and keeps moderation logs.
 
 ## Features
 
-### Automatic Moderation
-- Detects banned words in messages
-- Per-server (guild-specific) banned word lists
-- Warning system:
-  - 1st offense → Warning
-  - 2nd offense → 1 hour timeout
-  - 3rd+ offense → 2 hour timeout
-- Automatically deletes offending messages
-- Moderators are exempt from filtering
+- **Banned-word filter:** each server has its own word list. The filter also looks for common workarounds such as leetspeak, lookalike characters, extra punctuation or spacing, and stretched-out letters.
+- **Image text scanning:** reads English text in image attachments using local OCR. Images over 10 MiB or 20 million pixels are skipped. For animated or multi-page images, only the first and last frames are scanned.
+- **Spam protection (off by default):** detects message floods, repeated messages, mass mentions, and link spam.
+- **Raid alerts (off by default):** alerts the server and its owner when 10 or more members join within 30 seconds. No members are punished automatically.
+- **Warnings:** spam and banned-word warnings are counted separately for each member in each server.
+- **Moderation logs:** infractions are saved locally and can also be posted to a private channel. Saved logs older than 30 days are deleted by a cleanup task that runs at startup and every 24 hours.
 
-### Logging System
-Stores moderation actions in SQLite:
-- Warnings
-- Timeouts
-- Offending message content
-- Timestamps
-- User moderation history
+Members with the **Moderate Members** permission are exempt from the word and spam filters.
 
-### Admin Commands
-Moderators can:
+## Warning Levels
 
-| Command | Description |
-|--------|-------------|
-| `!addword <word>` | Add banned word |
-| `!removeword <word>` | Remove banned word |
-| `!listwords` | Show banned words |
-| `!clearwarnings <member>` | Reset a user's warnings |
-| `!logs <member>` | View recent infractions |
-| `!commands` | Show bot commands |
-| `!about` | About the bot |
+| Active warnings in a category | Action |
+|---|---|
+| 1 | Warning |
+| 2 | 1-hour timeout |
+| 3 or more | 2-hour timeout |
+| 4 or more, with `/banfeature` on | Ban |
 
----
+The bot also tries to delete the offending message. By default, a category's count resets after 30 days without a new warning in that category. Change this with `/warningexpiry`.
 
-# Tech Stack
+## Requirements
 
-- Python 3
-- discord.py
-- SQLite3
-- python-dotenv
+- Python 3.11 or newer (installation and OCR tested with Python 3.14 on Windows)
+- A Discord bot token
+- The packages in `requirements.txt`
+- English Tesseract language data at `tessdata/eng.traineddata`
 
----
+`tesserocr` includes the Tesseract engine when installed from a prebuilt Windows package. If no prebuilt package is available for your system, you may need Tesseract, Leptonica, and build tools to install it.
 
-# Installation
+## Installation
 
-## Clone Repository
+### 1. Clone the repository
 
 ```bash
 git clone https://github.com/yourusername/discord-moderation-bot.git
 cd discord-moderation-bot
 ```
 
-## Install Dependencies
+### 2. Install the dependencies
 
-```bash
-pip install -r requirements.txt
+Windows (PowerShell):
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Or install manually:
+macOS or Linux:
 
 ```bash
-pip install discord.py python-dotenv
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
 ```
 
----
+### 3. Check the OCR language data
 
-# Setup
+Make sure `tessdata/eng.traineddata` exists. If it doesn't, download `eng.traineddata` from [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) and put it in the `tessdata` folder. Without it, image scans fail, but the rest of the bot still works.
 
-Create a `.env` file:
+### 4. Add your bot token
+
+Create a `.env` file in the project folder:
 
 ```env
 DISCORD_TOKEN=your_bot_token_here
 ```
 
----
+Never share or commit this file. It is excluded by `.gitignore`.
 
-# Run Bot
+### 5. Set up the bot in Discord
 
-```bash
-python bot.py
-```
+In the [Discord Developer Portal](https://discord.com/developers/applications), open your application's **Bot** page and turn on:
 
----
+- **Server Members Intent**
+- **Message Content Intent**
 
-# Required Bot Permissions
+Create an invite link with the `bot` and `applications.commands` scopes and these permissions:
 
-Give the bot:
-
-- Read Messages/View Channels
+- View Channels
 - Send Messages
+- Embed Links
 - Manage Messages
-- Moderate Members (required for timeouts)
-- Send Direct Messages (optional)
+- Moderate Members
+- Ban Members (only needed for `/banfeature`)
 
-Also make sure the bot’s role is **above members it needs to timeout**.
+After inviting the bot, move its role **above the roles of the members it needs to moderate**.
 
----
+## Run the Bot
 
-# Database Files
+Windows (PowerShell):
 
-The bot creates these automatically:
+```powershell
+.\.venv\Scripts\python.exe app.py
+```
 
-| File | Purpose |
-|------|---------|
-| `users_warning.db` | User warning counts |
-| `naughty_words.db` | Banned words per server |
-| `mod_logs.db` | Moderation logs |
+macOS or Linux:
 
-No manual setup needed.
+```bash
+./.venv/bin/python app.py
+```
 
----
+The bot syncs its slash commands when it starts.
 
-# How It Works
+## Commands
 
-## Warning Flow
+### Everyone
+
+| Command | Description |
+|---|---|
+| `/about` | Learn about the bot |
+| `/commands` | List the bot's commands |
+| `/support` | Support the bot's development |
+
+### Moderators
+
+These commands require the **Moderate Members** permission.
+
+| Command | Description |
+|---|---|
+| `/addword <word>` | Add a banned word |
+| `/removeword <word>` | Remove a banned word |
+| `/listwords` | Show the server's banned words |
+| `/warnings <member>` | Show a member's active warnings |
+| `/clearwarnings <member>` | Clear a member's warnings |
+| `/logs <member>` | Show a member's 10 most recent infractions |
+| `/banfeature` | Turn bans from the fourth warning on or off |
+| `/spamprotection` | Turn spam protection on or off |
+| `/raidprotection` | Turn raid alerts on or off |
+| `/setmodlog [channel]` | Set the moderation-log channel, or leave out the channel to turn it off |
+| `/warningexpiry <days>` | Set warning expiry from 0 to 365 days (0 means never) |
+
+### Bot owner
+
+The owner also has these prefix commands: `!announce`, `!supportserver`, `!supportpay`, `!survey`, `!pollannounce`, `!pollresults`, and `!servers`.
+
+**Note:** `!announce`, `!supportserver`, `!supportpay`, `!survey`, and `!pollannounce` are meant for messages to every server the bot is in. Check the message text in `app.py` before using them.
+
+## Data Files
+
+The bot creates any missing database files when it starts.
+
+| File | Contents |
+|---|---|
+| `guild_settings.db` | Server settings |
+| `mod_logs.db` | Infraction logs, including usernames and message text |
+| `naughty_words.db` | Each server's banned words |
+| `polls.db` | IDs of poll messages |
+| `users_warning.db` | Warning counts |
+
+These files may contain private server data, so take care when sharing them.
+
+## Project Structure
 
 ```text
-User says banned word
-↓
-Warning #1 issued
-↓
-Second offense
-↓
-1 hour timeout
-↓
-Third+ offense
-↓
-2 hour timeout
+.
+├── app.py
+├── requirements.txt
+├── README.md
+├── .gitignore
+├── .env                    # Create this yourself; do not commit it
+├── tessdata/
+│   └── eng.traineddata
+├── attached_assets/        # Images that app.py does not use
+└── *.db                    # Bot data
 ```
 
-Warnings are stored per user **per server**.
+## Known Limitations
 
----
-
-# Example Usage
-
-Add banned word:
-
-```bash
-!addword spamword
-```
-
-Remove banned word:
-
-```bash
-!removeword spamword
-```
-
-View logs:
-
-```bash
-!logs @user
-```
-
-Clear warnings:
-
-```bash
-!clearwarnings @user
-```
-
----
-
-# Project Structure
-
-```text
-discord-moderation-bot/
-│
-├── bot.py
-├── .env
-├── users_warning.db
-├── naughty_words.db
-├── mod_logs.db
-└── README.md
-```
-
----
-
-# Future Improvements
-Planned features:
-
-- Slash commands
-- Auto-expiring warnings
-- Kick/ban escalation
-- Web dashboard
-- Regex-based word filtering
-- Better anti-bypass filtering
-- Logging channel support
-
----
-
-# Notes
-
-Current word filtering uses simple substring matching:
-
-```python
-if word.lower() in message.content.lower()
-```
-
-This may trigger false positives (`ass` inside `class`).
-
-Future improvement:
-- Whole-word regex matching
-- Leetspeak detection
-- Anti-obfuscation filtering
-
----
-
-# Invite Bot
-Generate invite link with scopes:
-
-- `bot`
-- `applications.commands`
-
-Permissions integer should include moderation permissions.
-
-
+- The word filter can match text inside longer words or across spaces. For example, banning `ass` also matches `class`.
+- OCR accuracy depends on the image, so some text may be missed or misread.
